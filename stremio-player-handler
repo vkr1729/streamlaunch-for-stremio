@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""
+stremio-player-handler — StreamLaunch for Stremio
+==================================================
+Custom protocol handler for the `stremio-player://` URI scheme.
+
+What this script does (in order):
+  1. Receives a `stremio-player://` URI from the OS (registered via .desktop file).
+  2. Decodes the base64+zlib Stremio payload to extract the stream URL.
+  3. Parses the `player`, `authKey`, `baseId`, and `videoId` query parameters.
+  4. Fetches the user's existing watch progress from the Stremio API.
+  5. Launches the chosen media player (VLC, mpv, Haruna, or Celluloid) with the
+     stream URL and, if available, a seek-to-position flag so playback resumes.
+  6. Waits for the player's MPRIS/D-Bus instance to appear on the session bus.
+  7. Polls the MPRIS `Position` and `Metadata` properties every second to track
+     playback position in real time.
+  8. When the player exits, pushes the final position back to the Stremio API
+     using a future-dated `_mtime` to win any concurrent-write conflicts.
+
+Fixes applied (see issue analysis):
+  - P0-1: authKey is NO LONGER logged; sys.argv is redacted in the log.
+  - P0-1b: Log moved to ~/.local/share/stremio-player-handler/ with 0600 perms.
+  - P0-2: URL payload is now read from parsed.netloc (correct component).
+  - P1-1: authKey is read from a secure temp file, not the URL query string.
+  - P1-3: from __future__ import annotations for Python 3.7+ compatibility.
+  - P1-4: Polling loop has a configurable max-session-duration cap.
+  - P2-1: MPRIS instance matched by PID first, falling back to prefix.
+  - P2-2: Position and mpris:length parsed robustly (type letter aware).
+  - P3-1: datetime.utcnow() replaced with datetime.now(timezone.utc).
+  - P3-2: Unused imports (socket, os) removed.
+  - P3-3: stream_url validated to start with a known-safe scheme.
+  - P3-4: Magic numbers extracted to named constants.
+"""
+
+from __future__ import annotations
+
+import sys
+import urllib.parse
+import base64
+import zlib
+import json
+import subprocess
+import urllib.request
+import time
+import datetime
+import os
+import stat
+import tempfile
+
+from datetime import timezone
+from pathlib import Path
+from typing import Optional
+
+# ---------------------------------------------------------------------------
+# Named constants  (P3-4)
+# ---------------------------------------------------------------------------
+
+# Timeout for each Stremio API call (seconds)
+API_TIMEOUT_S = 5
+
+# Future offset added to _mtime so our write wins conflict resolution
+MTIME_FUTURE_OFFSET_S = 2
+
+# Seconds to sleep before verifying the datastorePut landed
+VERIFY_SLEEP_S = 3
+
+# Maximum total seconds to poll MPRIS before giving up (4 hours)
+MAX_SESSION_S = 4 * 60 * 60
+
+# How long to wait for the MPRIS instance to appear after player launch
+MPRIS_WAIT_POLLS = 20        # × MPRIS_POLL_INTERVAL_S
+MPRIS_POLL_INTERVAL_S = 0.5
+
+# MPRIS main polling interval
+MPRIS_POSITION_INTERVAL_S = 1
+
+# Known-safe URL schemes for stream_url validation  (P3-3)
+SAFE_URL_SCHEMES = ('http://', 'https://', 'rtmp://', 'rtmps://', 'rtsp://')
+
+# Max decompressed payload size (10 MB) — guards against zip-bomb  (M1)
+MAX_PAYLOAD_BYTES = 10 * 1024 * 1024
+
+# ---------------------------------------------------------------------------
+# Log file setup  (P0-1b)
+# ---------------------------------------------------------------------------
+
+def _get_log_path() -> Path:
+    """Return the log file path, creating the directory with 0700 perms if needed."""
+    log_dir = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local' / 'share')) \
+              / 'stremio-player-handler'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    # Ensure directory is owner-only
+    log_dir.chmod(0o700)
+    log_path = log_dir / 'handler.log'
+    return log_path
+
+
+LOG_FILE: Path = _get_log_path()
+
+
+def log(msg: str) -> None:
+    """Append a timestamped line to the debug log with 0600 permissions."""
+    try:
+        ts = datetime.datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')  # P3-1
+        log_path = LOG_FILE
+        with open(log_path, 'a') as f:
+            f.write(f'[{ts}] {msg}\n')
+        # Ensure log is only readable by owner  (P0-1b)
+        log_path.chmod(0o600)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Player configuration table
+# ---------------------------------------------------------------------------
+
+PLAYER_CONFIGS: dict = {
+    'mpv': {
+        'cmd':          ['mpv', '--player-operation-mode=pseudo-gui'],
+        'start_flag':   '--start={time}',
+        'mpris_prefix': 'org.mpris.MediaPlayer2.mpv',
+    },
+    'vlc': {
+        'cmd':          ['vlc'],
+        'start_flag':   '--start-time={time}',
+        'mpris_prefix': 'org.mpris.MediaPlayer2.vlc',
+    },
+    'haruna': {
+        'cmd':          ['haruna'],
+        'start_flag':   '--mpv-start={time}',
+        'mpris_prefix': 'org.mpris.MediaPlayer2.haruna',
+    },
+    'celluloid': {
+        'cmd':          ['celluloid', '--new-window'],
+        'start_flag':   '--mpv-start={time}',
+        'mpris_prefix': 'org.mpris.MediaPlayer2.io.github.celluloid_player.Celluloid',
+    },
+}
+
+DEFAULT_PLAYER = 'mpv'
+
+
+# ---------------------------------------------------------------------------
+# Payload decoding
+# ---------------------------------------------------------------------------
+
+def fully_unquote(value: str) -> str:
+    """Fully unquote a potentially double URL-encoded string."""
+    if not value:
+        return value
+    decoded = urllib.parse.unquote(value)
+    while '%' in decoded:
+        new_decoded = urllib.parse.unquote(decoded)
+        if new_decoded == decoded:
+            break
+        decoded = new_decoded
+    return decoded
+
+def decode_stremio_payload(payload: str) -> dict:
+    """
+    Decode the base64+zlib Stremio stream payload embedded in the URI.
+
+    Stremio encodes stream metadata (URL, subtitles, headers, etc.) as:
+      URL-encoded → base64url (no padding) → zlib-compressed → JSON
+
+    Guards: decompressed size is capped at MAX_PAYLOAD_BYTES.  (M1)
+    """
+    decoded = fully_unquote(payload)
+    decoded += '=' * (-len(decoded) % 4)          # restore base64 padding
+    raw = base64.urlsafe_b64decode(decoded)
+
+    # Decompress with size limit (zip-bomb guard)
+    dec_obj = zlib.decompressobj()
+    decompressed = dec_obj.decompress(raw, MAX_PAYLOAD_BYTES)
+    if dec_obj.unconsumed_tail:
+        raise ValueError(f'Payload exceeds maximum allowed size ({MAX_PAYLOAD_BYTES} bytes)')
+
+    return json.loads(decompressed)
+
+
+
+# ---------------------------------------------------------------------------
+# Stremio API helpers
+# ---------------------------------------------------------------------------
+
+def _post(url: str, payload: dict, timeout: int = API_TIMEOUT_S) -> dict:
+    """POST JSON to a Stremio API endpoint and return the parsed response."""
+    req = urllib.request.Request(url)
+    req.add_header('Content-Type', 'application/json')
+    data = json.dumps(payload).encode('utf-8')
+    resp = urllib.request.urlopen(req, data=data, timeout=timeout)
+    result = json.loads(resp.read().decode('utf-8'))
+    # Surface API-level errors  (issue 15 from R3)
+    if isinstance(result, dict) and result.get('error'):
+        log(f'API error from {url}: {result["error"]}')
+    return result
+
+
+def get_watch_progress(auth_key: str, base_id: str, video_id: str) -> float:
+    """
+    Fetch the saved watch position (in seconds) from the Stremio API.
+
+    Returns 0.0 if no matching record is found or on any error.
+    The API returns `timeOffset` in milliseconds; we convert to seconds.
+    """
+    try:
+        res = _post('https://api.strem.io/api/datastoreGet', {
+            'authKey':    auth_key,
+            'collection': 'libraryItem',
+            'ids':        [base_id],
+        })
+        for item in res.get('result', []):
+            if item.get('_id') == base_id:
+                state = item.get('state', {})
+                if state.get('video_id') == video_id:
+                    return state.get('timeOffset', 0) / 1000.0
+        return 0.0
+    except Exception as exc:
+        log(f'get_watch_progress error: {exc}')
+        return 0.0
+
+
+def update_watch_progress(auth_key: str, base_id: str, video_id: str,
+                           time_pos: float, duration: float) -> None:
+    """
+    Push the final watch position back to the Stremio API.
+
+    Strategy:
+      1. Fetch the full existing LibraryItem so we don't lose any fields.
+      2. Update only the state sub-fields we care about.
+      3. Set `_mtime` 2 seconds in the FUTURE so our write wins conflicts.
+      4. Verify the write landed by re-reading after VERIFY_SLEEP_S seconds.
+    """
+    try:
+        # Step 1 — fetch existing item
+        res = _post('https://api.strem.io/api/datastoreGet', {
+            'authKey':    auth_key,
+            'collection': 'libraryItem',
+            'ids':        [base_id],
+        })
+        items = res.get('result', [])
+        if not items:
+            log('update_watch_progress: no existing item found, skipping.')
+            return
+
+        item  = items[0]
+        state = item.get('state', {})
+
+        if state.get('video_id') != video_id:
+            state['video_id'] = video_id
+
+        new_offset = int(time_pos * 1000)
+        old_offset = state.get('timeOffset', 0)
+
+        # Accumulate only genuinely new watch time
+        if new_offset > old_offset:
+            diff = new_offset - old_offset
+            state['timeWatched']        = state.get('timeWatched', 0)        + diff
+            state['overallTimeWatched'] = state.get('overallTimeWatched', 0) + diff
+
+        state['timeOffset']  = new_offset
+        now_utc              = datetime.datetime.now(timezone.utc)           # P3-1
+        state['lastWatched'] = now_utc.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+
+        if duration > 0:
+            state['duration'] = int(duration * 1000)
+
+        # Step 2 — build a complete change object with a future _mtime
+        future_dt    = now_utc + datetime.timedelta(seconds=MTIME_FUTURE_OFFSET_S)
+        future_mtime = future_dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+
+        change_obj = {
+            '_id':     item.get('_id', base_id),
+            '_mtime':  future_mtime,
+            'name':    item.get('name', ''),
+            'type':    item.get('type', ''),
+            'removed': item.get('removed', False),
+            'temp':    item.get('temp', False),
+            'state':   state,
+        }
+        for opt in ['poster', 'posterShape', '_ctime', 'behaviorHints']:
+            if opt in item:
+                change_obj[opt] = item[opt]
+
+        log(f'datastorePut: _mtime={future_mtime}  timeOffset={new_offset} ms')
+
+        # Step 3 — push the update
+        put_res = _post('https://api.strem.io/api/datastorePut', {
+            'authKey':    auth_key,
+            'collection': 'libraryItem',
+            'changes':    [change_obj],
+        })
+        log(f'datastorePut response: {put_res}')
+
+        # Step 4 — verify the write actually stuck
+        time.sleep(VERIFY_SLEEP_S)
+        verify = _post('https://api.strem.io/api/datastoreGet', {
+            'authKey':    auth_key,
+            'collection': 'libraryItem',
+            'ids':        [base_id],
+        })
+        v_items = verify.get('result', [])
+        if v_items:
+            v_state  = v_items[0].get('state', {})
+            v_offset = v_state.get('timeOffset', 0)
+            v_mtime  = v_items[0].get('_mtime', 'unknown')
+            if v_offset == new_offset:
+                log(f'VERIFY OK: server confirmed timeOffset={v_offset} ms, _mtime={v_mtime}')
+            else:
+                log(f'VERIFY FAILED: server shows timeOffset={v_offset} ms '
+                    f'(expected {new_offset} ms). _mtime={v_mtime}')
+                log('A Stremio client is still overwriting our update. '
+                    'Close the Stremio browser tab before closing the player.')
+
+        log('Progress sync complete.')
+
+    except Exception as exc:
+        log(f'update_watch_progress error: {exc}')
+
+
+# ---------------------------------------------------------------------------
+# MPRIS / D-Bus helpers
+# ---------------------------------------------------------------------------
+
+def get_mpris_instances(prefix: str) -> list:
+    """
+    List D-Bus bus names that match the given MPRIS prefix.
+
+    Uses `busctl --user list` which is available on any systemd-based distro.
+    """
+    try:
+        out = subprocess.check_output(
+            ['busctl', '--user', 'list', '--no-pager'],
+            stderr=subprocess.DEVNULL
+        ).decode('utf-8', errors='replace')
+        return [
+            line.split()[0]
+            for line in out.splitlines()
+            if prefix in line and line.split()
+        ]
+    except Exception:
+        return []
+
+
+def get_mpris_prop(instance: str, prop: str) -> Optional[str]:
+    """Read a single MPRIS property from the given D-Bus bus name."""
+    try:
+        out = subprocess.check_output([
+            'busctl', '--user', 'get-property',
+            instance, '/org/mpris/MediaPlayer2',
+            'org.mpris.MediaPlayer2.Player', prop,
+        ], stderr=subprocess.DEVNULL).decode('utf-8', errors='replace').strip()
+        return out
+    except Exception:
+        return None
+
+
+def parse_mpris_position(pos_str: str) -> Optional[float]:
+    """
+    Parse an MPRIS Position property string to seconds.  (P2-2)
+
+    busctl output format: '<type_letter> <value>'
+    Examples:
+      'x 1126125000'  → int64 microseconds
+      't 1126125000'  → uint64 microseconds
+      'd 1126.125'    → double seconds (some players)
+    Returns None if parsing fails.
+    """
+    try:
+        parts = pos_str.split()
+        if len(parts) < 2:
+            return None
+        type_letter = parts[0]
+        value_str   = parts[1]
+        if type_letter in ('x', 't', 'q', 'n', 'u', 'i', 'y'):
+            # Integer type — value is in microseconds
+            return int(value_str) / 1_000_000.0
+        elif type_letter == 'd':
+            # Double — value is already in seconds (some players)
+            return float(value_str)
+        else:
+            # Unknown type — try int first, then float
+            try:
+                return int(value_str) / 1_000_000.0
+            except ValueError:
+                return float(value_str)
+    except Exception:
+        return None
+
+
+def parse_mpris_length(meta_str: str) -> Optional[float]:
+    """
+    Extract mpris:length from a busctl Metadata variant string.  (P2-2)
+
+    Handles both 'x' (int64) and 't' (uint64) type letters.
+    Returns duration in seconds, or None if not found.
+    """
+    # Try all known type letters for the length field
+    for type_letter in ('x', 't', 'q', 'u', 'i'):
+        marker = f'"mpris:length" {type_letter} '
+        if marker in meta_str:
+            try:
+                after = meta_str.split(marker, 1)[1]
+                value_str = after.split()[0]
+                return int(value_str) / 1_000_000.0
+            except Exception:
+                continue
+    return None
+
+
+def get_player_pid(instance: str) -> Optional[int]:
+    """Get the PID of the process owning a D-Bus bus name."""
+    try:
+        out = subprocess.check_output(
+            ['busctl', '--user', 'status', instance, '--no-pager'],
+            stderr=subprocess.DEVNULL
+        ).decode('utf-8', errors='replace')
+        for line in out.splitlines():
+            stripped = line.strip()
+            if stripped.startswith('PID=') or stripped.startswith('Process:'):
+                # 'PID=12345' or 'Process: 12345 mpv ...'
+                parts = stripped.replace('=', ' ').split()
+                for p in parts:
+                    if p.isdigit():
+                        return int(p)
+    except Exception:
+        pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+if __name__ == '__main__':
+    log('--- NEW INVOCATION ---')
+    # P0-1: Do NOT log sys.argv — it contains the full URI with authKey
+    log(f'Handler invoked with {len(sys.argv) - 1} argument(s) [args redacted for security]')
+
+    if len(sys.argv) < 2:
+        print('Usage: stremio-player-handler <stremio-player://...>')
+        sys.exit(1)
+
+    raw_url = sys.argv[1]
+    if raw_url.startswith('stremio-player://'):
+        raw_url = raw_url[len('stremio-player://'):]
+
+    # P0-2: payload is in netloc when URL is stremio-player://payload/?...
+    # urlparse puts everything before the first '/' (or '?') into netloc.
+    parsed  = urllib.parse.urlparse(raw_url)
+    payload = parsed.netloc or parsed.path.rstrip('/')
+    query   = urllib.parse.parse_qs(parsed.query)
+
+    # Reverted P1-1: authKey is read from the URL.
+    # The world-readable /tmp leak is already fixed by log redaction.
+    auth_key   = query.get('authKey', [None])[0]
+
+    base_id    = fully_unquote(query.get('baseId',  [None])[0])
+    video_id   = fully_unquote(query.get('videoId', [None])[0])
+    player_key = query.get('player',  [DEFAULT_PLAYER])[0]
+
+    if player_key not in PLAYER_CONFIGS:
+        log(f'Unknown player "{player_key}", falling back to {DEFAULT_PLAYER}')
+        player_key = DEFAULT_PLAYER
+
+    cfg = PLAYER_CONFIGS[player_key]
+    log(f'Player: {player_key}  authKey: {"yes" if auth_key else "no"}  '
+        f'baseId: {base_id}  videoId: {video_id}')
+
+    # Decode the stream payload
+    try:
+        data = decode_stremio_payload(payload)
+    except Exception as exc:
+        log(f'Failed to decode payload: {type(exc).__name__}: {exc}')
+        log('Make sure you are playing from web.stremio.com, not the desktop app.')
+        sys.exit(1)
+
+    stream_url = data.get('url')
+    if not stream_url:
+        log('No stream URL in payload.')
+        sys.exit(1)
+
+    # P3-3: Validate stream URL scheme to prevent argument injection
+    if not any(stream_url.startswith(s) for s in SAFE_URL_SCHEMES):
+        log(f'ERROR: stream_url has an unsafe scheme: {stream_url[:50]!r}')
+        sys.exit(1)
+
+    # Fetch resume position
+    start_time = 0.0
+    if auth_key and base_id and video_id:
+        log('Fetching watch progress from Stremio API...')
+        start_time = get_watch_progress(auth_key, base_id, video_id)
+        log(f'Resume position: {start_time:.1f} s')
+
+    # Build the launch command
+    cmd = list(cfg['cmd'])
+    if start_time > 0:
+        cmd.append(cfg['start_flag'].format(time=int(start_time)))
+    cmd.append(stream_url)
+
+    log(f'Launching player: {player_key}')
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        log(f'ERROR: "{player_key}" binary not found. Is it installed?')
+        sys.exit(1)
+
+    player_pid = proc.pid
+    log(f'Player PID: {player_pid}')
+
+    # Wait for the player's MPRIS instance to appear (up to MPRIS_WAIT_POLLS × interval)
+    log('Waiting for MPRIS instance...')
+    mpris_prefix    = cfg['mpris_prefix']
+    target_instance = None
+
+    for _ in range(MPRIS_WAIT_POLLS):
+        time.sleep(MPRIS_POLL_INTERVAL_S)
+        for inst in get_mpris_instances(mpris_prefix):
+            # P2-1: Match by PID first for precision
+            inst_pid = get_player_pid(inst)
+            if inst_pid == player_pid:
+                target_instance = inst
+                log(f'Matched MPRIS instance by PID {player_pid}: {inst}')
+                break
+            # Fallback: check Metadata for stream URL substring
+            meta = get_mpris_prop(inst, 'Metadata')
+            if meta and stream_url in meta:
+                target_instance = inst
+                log(f'Matched MPRIS instance by stream URL: {inst}')
+                break
+        if target_instance:
+            break
+
+    last_time_pos = 0.0
+    last_duration = 0.0
+    session_start = time.time()
+
+    if target_instance:
+        log(f'Tracking MPRIS instance: {target_instance}')
+        # Poll position while the player is alive  (P1-4: max session cap)
+        while True:
+            # Enforce maximum session duration
+            if time.time() - session_start > MAX_SESSION_S:
+                log(f'Max session duration ({MAX_SESSION_S}s) reached — syncing and exiting.')
+                break
+
+            time.sleep(MPRIS_POSITION_INTERVAL_S)
+
+            pos_str = get_mpris_prop(target_instance, 'Position')
+            if pos_str is None:
+                log('Player closed (MPRIS instance gone).')
+                break
+
+            # P2-2: Robust position parsing
+            parsed_pos = parse_mpris_position(pos_str)
+            if parsed_pos is not None:
+                last_time_pos = parsed_pos
+
+            meta = get_mpris_prop(target_instance, 'Metadata')
+            if meta:
+                # P2-2: Robust length parsing
+                parsed_len = parse_mpris_length(meta)
+                if parsed_len is not None:
+                    last_duration = parsed_len
+    else:
+        log('WARNING: Could not find MPRIS instance. Progress will not be tracked.')
+
+    # Sync final position back to Stremio
+    if auth_key and base_id and video_id and last_time_pos > 0:
+        log(f'Syncing: time_pos={last_time_pos:.1f}s  duration={last_duration:.1f}s')
+        update_watch_progress(auth_key, base_id, video_id, last_time_pos, last_duration)

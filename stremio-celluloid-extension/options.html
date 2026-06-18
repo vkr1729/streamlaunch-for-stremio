@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StreamLaunch for Stremio — Settings</title>
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <img src="icons/icon48.png" alt="StreamLaunch icon" />
+      <div class="header-text">
+        <h1>StreamLaunch for Stremio</h1>
+        <p>Settings — choose your media player</p>
+      </div>
+    </div>
+
+    <p class="section-label">Preferred Media Player</p>
+
+    <div class="player-grid" id="playerGrid">
+
+      <label class="player-card">
+        <input type="radio" name="player" id="player-mpv" value="mpv" tabindex="0" />
+        <div class="player-label">
+          <span class="player-emoji">🎬</span>
+          <span class="player-name">mpv</span>
+          <span class="player-desc">Lightweight, best HDR &amp; subtitle support</span>
+        </div>
+        <span class="checkmark">✓</span>
+      </label>
+
+      <label class="player-card">
+        <input type="radio" name="player" id="player-vlc" value="vlc" tabindex="0" />
+        <div class="player-label">
+          <span class="player-emoji">🦺</span>
+          <span class="player-name">VLC</span>
+          <span class="player-desc">Most popular, widest format support</span>
+        </div>
+        <span class="checkmark">✓</span>
+      </label>
+
+      <label class="player-card">
+        <input type="radio" name="player" id="player-haruna" value="haruna" tabindex="0" />
+        <div class="player-label">
+          <span class="player-emoji">🦅</span>
+          <span class="player-name">Haruna</span>
+          <span class="player-desc">KDE-native, mpv-powered, modern UI</span>
+        </div>
+        <span class="checkmark">✓</span>
+      </label>
+
+      <label class="player-card">
+        <input type="radio" name="player" id="player-celluloid" value="celluloid" tabindex="0" />
+        <div class="player-label">
+          <span class="player-emoji">🎞️</span>
+          <span class="player-name">Celluloid</span>
+          <span class="player-desc">GNOME-native, mpv-powered, minimal UI</span>
+        </div>
+        <span class="checkmark">✓</span>
+      </label>
+
+    </div>
+
+    <div class="save-row">
+      <button class="btn-save" id="saveBtn">Save Settings</button>
+      <!-- aria-live="polite" so screen readers announce save confirmation (R2 M14) -->
+      <span class="status-msg" id="statusMsg" role="status" aria-live="polite"></span>
+    </div>
+
+    <div class="info-box">
+      <strong>Make sure the selected player is installed</strong> and the
+      <strong>stremio-player-handler</strong> is registered on your system.
+      Run <code>install.sh</code> from the GitHub repo if you haven't already.
+      The handler reads your player preference from this setting automatically.
+    </div>
+  </div>
+
+  <script src="options.js"></script>
+</body>
+</html>

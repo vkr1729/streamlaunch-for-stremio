@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "StreamLaunch for Stremio",
+  "version": "2.1",
+  "description": "Watch Stremio Web content in your favourite Linux media player (VLC, mpv, Haruna, Celluloid) with seamless progress sync.",
+  "minimum_chrome_version": "88",
+  "icons": {
+    "16":  "icons/icon16.png",
+    "48":  "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_icon": {
+      "16":  "icons/icon16.png",
+      "48":  "icons/icon48.png",
+      "128": "icons/icon128.png"
+    },
+    "default_title": "StreamLaunch for Stremio — Open Options"
+  },
+  "permissions": [
+    "webRequest",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "*://api.strem.io/*",
+    "*://web.stremio.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://web.stremio.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:"
+  }
+}

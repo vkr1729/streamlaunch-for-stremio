@@ -1,0 +1,203 @@
+/* Fonts are loaded from the system — no external network requests (privacy fix) */
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg:        #0f0a1e;
+  --surface:   #1a1130;
+  --border:    #2d1f55;
+  --accent:    #7c3aed;
+  --accent-lt: #a855f7;
+  --text:      #e2d9f3;
+  --muted:     #8b7aa8;
+  --green:     #22c55e;
+  --radius:    12px;
+}
+
+body {
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  min-height: 100vh;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 40px 20px;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 32px;
+  width: 100%;
+  max-width: 520px;
+  box-shadow: 0 8px 40px rgba(124, 58, 237, 0.15);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 28px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--border);
+}
+
+.header img {
+  width: 48px;
+  height: 48px;
+  border-radius: 10px;
+}
+
+.header-text h1 {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.02em;
+}
+
+.header-text p {
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.section-label {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+
+.player-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 28px;
+}
+
+.player-card {
+  position: relative;
+  cursor: pointer;
+}
+
+.player-card input[type="radio"] {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+
+/* Keyboard focus indicator on the label when radio is focused */
+.player-card input[type="radio"]:focus-visible + .player-label {
+  outline: 2px solid var(--accent-lt);
+  outline-offset: 2px;
+}
+
+.player-label {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px 12px;
+  border: 2px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+  text-align: center;
+}
+
+.player-label:hover {
+  border-color: var(--accent);
+  background: rgba(124, 58, 237, 0.08);
+}
+
+.player-card input:checked + .player-label {
+  border-color: var(--accent);
+  background: rgba(124, 58, 237, 0.15);
+  box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.2);
+}
+
+.player-emoji { font-size: 28px; }
+
+.player-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.player-desc {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.checkmark {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 18px;
+  height: 18px;
+  background: var(--accent);
+  border-radius: 50%;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+}
+
+.player-card input:checked ~ .checkmark { display: flex; }
+
+.save-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.btn-save {
+  background: linear-gradient(135deg, var(--accent), var(--accent-lt));
+  color: #fff;
+  border: none;
+  padding: 12px 28px;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.15s, transform 0.1s;
+}
+
+.btn-save:hover { opacity: 0.88; }
+.btn-save:active { transform: scale(0.97); }
+
+.status-msg {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--green);
+  opacity: 0;
+  transition: opacity 0.3s;
+}
+
+.status-msg.visible { opacity: 1; }
+
+.status-msg.error {
+  color: #f87171;
+}
+
+.info-box {
+  margin-top: 24px;
+  padding: 14px 16px;
+  background: rgba(124, 58, 237, 0.08);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.info-box strong { color: var(--text); }
